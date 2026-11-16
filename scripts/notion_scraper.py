@@ -9,6 +9,17 @@ Parses the DOM exported from a Notion AI chat and produces a clean Markdown
 transcript with user/assistant turns, inline formatting (bold, italic),
 headings, bullet lists, numbered lists, quotes, code blocks, tables, edit
 references, links, and dividers.
+
+Two DOM variants are supported:
+
+1. **Shared-chat export** — turns are marked by ``data-agent-chat-user-step-id``
+   (user) and ``data-content-editable-root`` (assistant), and content blocks
+   carry ``notion-*-block`` classes.
+2. **Saved app page** ("Save Page As" from a logged-in Notion tab) — turns are
+   marked by ``data-agent-service-find-row`` and their role is encoded in the
+   row's ``justify-content`` style. Content is plain semantic HTML (``p``,
+   ``h2``, ``ul``, ``table``, ...) with no Notion block classes, so it is
+   rendered structurally rather than through block selectors.
 """
 
 import argparse
@@ -17,6 +28,13 @@ import sys
 from pathlib import Path
 
 from bs4 import BeautifulSoup, NavigableString, Tag
+
+# Timestamp rows such as "October 4 at 10:13 PM" appear as standalone rows in
+# the saved app page and also inside each user bubble.
+_TS_RE = re.compile(
+    r"^(January|February|March|April|May|June|July|August|September|October|"
+    r"November|December)\s+\d{1,2}\s+at\s+\d{1,2}:\d{2}\s*(AM|PM)$"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -84,6 +102,10 @@ def _extract_inline(node: Tag) -> str:
                     parts.append(f"[{inner}]({href})")
                 elif inner:
                     parts.append(inner)
+                elif href:
+                    # Citation tokens in the saved app page are icon-only
+                    # anchors; keep the target as a footnote marker.
+                    parts.append(f"[^{href}]")
                 continue
 
             style = child.get("style", "")
@@ -104,9 +126,18 @@ def _extract_inline(node: Tag) -> str:
             )
             inner = " ".join(text.split())  # collapse whitespace inside the span
             if is_bold:
-                inner = f"**{inner}**"
+                # A bold span nested inside bold text would otherwise emit
+                # "****"; the outer emphasis already covers the inner text.
+                inner = f"**{inner.replace('**', '')}**"
             if is_italic:
                 inner = f"*{inner}*"
+            # Adjacent bold siblings (Notion often splits a bold phrase at a
+            # date token) would otherwise meet as "**...****...**". Merge them
+            # into one continuous run.
+            if (is_bold and not is_italic and inner.startswith("**")
+                    and parts and parts[-1].endswith("**")):
+                parts[-1] = parts[-1][:-2]
+                inner = inner[2:]
             parts.append(inner)
     return "".join(parts)
 
@@ -255,7 +286,12 @@ def _table_to_md(table: Tag) -> str:
         cells: list[str] = []
         for cell in tr.find_all(["th", "td"]):
             leaf = _leaf(cell)
-            text = _collapse(_extract_inline(leaf)) if leaf else _collapse(cell.get_text(" ", strip=True))
+            if leaf is not None:
+                text = _collapse(_extract_inline(leaf))
+            else:
+                # Saved app pages have no editable leaf; render the cell's
+                # inline markup directly so links and bold survive.
+                text = _collapse(_extract_inline(cell))
             # Escape table syntax without losing the cell's content.
             cells.append(text.replace("|", r"\|").replace("\n", "<br>"))
         if cells:
@@ -282,24 +318,209 @@ def _table_to_md(table: Tag) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Saved app page: structural rendering (no notion-* block classes)
+# ---------------------------------------------------------------------------
+
+_APP_BLOCK_TAGS = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li",
+                   "table", "pre", "blockquote", "hr"}
+
+# Reusable empty wrapper used by ``_inline_of`` to force child-level rendering.
+_INLINE_WRAPPER = BeautifulSoup("<span></span>", "html.parser").span
+
+
+def _inline_of(node: Tag | NavigableString) -> str:
+    """Inline Markdown for a node, whether it is a string or an element.
+
+    ``_extract_inline`` applies formatting to a node's *children*, so a node
+    passed in directly (for example an ``<a>`` that is a direct child of a
+    list item) would otherwise lose its own link target or styling. Render it
+    through a throwaway wrapper so the same child-level rules apply.
+    """
+    if isinstance(node, NavigableString):
+        return str(node).replace("\u200b", "")
+    wrapper = _INLINE_WRAPPER.__copy__()
+    wrapper.append(node.__copy__())
+    return _extract_inline(wrapper)
+
+
+def _li_inline(li: Tag) -> str:
+    """Inline text of a list item, excluding any nested list."""
+    parts: list[str] = []
+    for child in li.children:
+        if isinstance(child, Tag) and child.name in {"ul", "ol"}:
+            continue
+        parts.append(_inline_of(child))
+    # Children are rendered independently, so adjacent bold runs still meet as
+    # "****"; merge them once the item's inline text is assembled.
+    return _collapse("".join(parts)).replace("****", "")
+
+
+def _render_block(block: Tag, depth: int = 0) -> str | None:
+    """Render one semantic HTML block from a saved app page to Markdown."""
+    name = block.name
+    indent = "  " * depth
+
+    if name == "hr":
+        return "---"
+
+    if re.fullmatch(r"h[1-6]", name):
+        text = _collapse(_extract_inline(block))
+        return f"{'#' * int(name[1])} {text}" if text else None
+
+    if name == "p":
+        text = _collapse(_extract_inline(block))
+        return text or None
+
+    if name in {"ul", "ol"}:
+        lines: list[str] = []
+        for i, li in enumerate(block.find_all("li", recursive=False), start=1):
+            marker = "-" if name == "ul" else f"{i}."
+            lines.append(f"{indent}{marker} {_li_inline(li)}".rstrip())
+            for nested in li.find_all(["ul", "ol"], recursive=False):
+                sub = _render_block(nested, depth + 1)
+                if sub:
+                    lines.append(sub)
+        return "\n".join(lines) if lines else None
+
+    if name == "table":
+        return _table_to_md(block)
+
+    if name == "pre":
+        code = block.get_text().replace("\u200b", "").rstrip("\n")
+        return f"```\n{code}\n```"
+
+    if name == "blockquote":
+        text = _collapse(_extract_inline(block))
+        if not text:
+            return None
+        return "\n".join(f"> {line}" if line else ">" for line in text.splitlines())
+
+    text = _collapse(_extract_inline(block))
+    return text or None
+
+
+def _md_from_html(root: Tag) -> str:
+    """Render the outermost semantic blocks under ``root`` as Markdown."""
+    blocks = [el for el in root.find_all(True) if el.name in _APP_BLOCK_TAGS]
+    emitted: list[Tag] = []
+    out: list[str] = []
+    for block in blocks:
+        if any(parent in emitted for parent in block.parents):
+            continue
+        emitted.append(block)
+        md = _render_block(block)
+        if md:
+            out.append(md)
+    if out:
+        return "\n\n".join(out)
+    return _collapse(_extract_inline(root))
+
+
+# ---------------------------------------------------------------------------
 # Top-level parsing: user vs assistant turns
 # ---------------------------------------------------------------------------
 
 def _extract_user_date(user_step_div: Tag) -> str | None:
-    """Try to find the date label near a user step div (e.g. 'Apr 13')."""
+    """Try to find the date label near a user turn (e.g. 'Apr 13')."""
     for desc in user_step_div.descendants:
-        if isinstance(desc, Tag):
-            style = desc.get("style", "")
-            if "font-size: 12px" in style and "color: var(--c-texTer)" in style:
-                text = desc.get_text(strip=True)
-                if text and len(text) < 20:
-                    return text
+        if not isinstance(desc, Tag):
+            continue
+        style = desc.get("style", "")
+        if "font-size: 12px" not in style or "color: var(--c-texTer)" not in style:
+            continue
+        text = desc.get_text(strip=True)
+        # Full timestamps ("October 4 at 10:13 PM") exceed a naive length bound,
+        # so recognise them explicitly as well as short date labels.
+        if text and (_TS_RE.match(text) or len(text) < 20):
+            return text
     return None
+
+
+def _app_row_role(row: Tag) -> str:
+    """Saved app pages encode the author by alignment: right = user."""
+    style = row.get("style") or ""
+    return "user" if "flex-end" in style else "assistant"
+
+
+def _app_row_nodes(row: Tag) -> list[Tag]:
+    """Outermost elements carrying the row's actual message text."""
+    hits = [el for el in row.find_all(True)
+            if "user-select: text" in (el.get("style") or "")]
+    nodes: list[Tag] = []
+    for el in hits:
+        if any(parent in nodes for parent in el.parents):
+            continue
+        nodes.append(el)
+    return nodes
+
+
+def _format_messages(messages: list[dict]) -> str:
+    """Render collected turns as a Markdown transcript."""
+    parts: list[str] = []
+    for msg in messages:
+        # Adjacent bold runs can still meet as "****" wherever a message is
+        # rendered child-by-child (list items, user bubbles); collapse them.
+        text = msg["text"].replace("****", "")
+        if msg["role"] == "user":
+            date_str = f" ({msg['date']})" if msg.get("date") else ""
+            parts.append(f"# User{date_str}\n\n{text}")
+        elif msg["role"] == "meta":
+            # Tool/status rows are not messages; keep them as italic notes.
+            parts.append(f"*{text}*")
+        else:
+            parts.append(f"# Assistant\n\n{text}")
+    return "\n\n---\n\n".join(parts) + "\n"
+
+
+def _parse_app_page(soup: BeautifulSoup) -> str:
+    """Parse a saved Notion app page into a Markdown transcript."""
+    rows = soup.find_all(attrs={"data-agent-service-find-row": True})
+    messages: list[dict] = []
+    pending_ts: str | None = None
+
+    for row in rows:
+        nodes = _app_row_nodes(row)
+        if not nodes:
+            text = _collapse(row.get_text(" ", strip=True))
+            if not text:
+                continue
+            if _TS_RE.match(text):
+                pending_ts = text
+            else:
+                messages.append({"role": "meta", "text": text})
+            continue
+
+        if _app_row_role(row) == "user":
+            body = "\n".join(
+                "\n".join(_collapse(line) for line in _inline_of(n).splitlines())
+                for n in nodes
+            ).strip()
+            if not body:
+                continue
+            messages.append({
+                "role": "user",
+                "text": body,
+                "date": _extract_user_date(row) or pending_ts,
+            })
+            pending_ts = None
+            continue
+
+        body = "\n\n".join(md for md in (_md_from_html(n) for n in nodes) if md)
+        if body:
+            messages.append({"role": "assistant", "text": body})
+
+    return _format_messages(messages)
 
 
 def parse_notion_chat(html: str) -> str:
     """Parse Notion AI chat HTML and return a Markdown transcript."""
     soup = BeautifulSoup(html, "html.parser")
+
+    # Saved app pages carry neither user-step nor editable-root markers; they
+    # expose one data-agent-service-find-row per turn instead.
+    if not soup.find_all(attrs={"data-agent-chat-user-step-id": True}) and \
+            soup.find(attrs={"data-agent-service-find-row": True}):
+        return _parse_app_page(soup)
 
     messages: list[dict] = []
 
@@ -383,16 +604,7 @@ def parse_notion_chat(html: str) -> str:
                     "text": "\n\n".join(lines),
                 })
 
-    # Format as Markdown
-    md_parts: list[str] = []
-    for msg in messages:
-        if msg["role"] == "user":
-            date_str = f" ({msg['date']})" if msg.get("date") else ""
-            md_parts.append(f"# User{date_str}\n\n{msg['text']}")
-        else:
-            md_parts.append(f"# Assistant\n\n{msg['text']}")
-
-    return "\n\n---\n\n".join(md_parts) + "\n"
+    return _format_messages(messages)
 
 
 # ---------------------------------------------------------------------------
