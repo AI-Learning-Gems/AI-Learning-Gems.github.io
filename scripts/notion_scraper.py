@@ -7,7 +7,8 @@ Usage:
 
 Parses the DOM exported from a Notion AI chat and produces a clean Markdown
 transcript with user/assistant turns, inline formatting (bold, italic),
-headings, bullet lists, numbered lists, and dividers.
+headings, bullet lists, numbered lists, quotes, code blocks, tables, edit
+references, links, and dividers.
 """
 
 import argparse
@@ -23,7 +24,7 @@ from bs4 import BeautifulSoup, NavigableString, Tag
 # ---------------------------------------------------------------------------
 
 def _extract_inline(node: Tag) -> str:
-    """Recursively extract text from a node, converting bold/italic spans.
+    """Recursively extract text from a node, converting inline formatting.
 
     Returns raw text with possible HTML-indentation whitespace; the caller
     is responsible for collapsing whitespace at the block level.
@@ -31,16 +32,76 @@ def _extract_inline(node: Tag) -> str:
     parts: list[str] = []
     for child in node.children:
         if isinstance(child, NavigableString):
-            parts.append(str(child))
+            # Notion uses zero-width spaces around some rendered tokens.
+            parts.append(str(child).replace("\u200b", ""))
         elif isinstance(child, Tag):
+            child_classes = set(child.get("class", []))
+
+            # Preserve explicit line breaks.
+            if child.name == "br":
+                parts.append("\n")
+                continue
+
+            # Notion renders equations twice: once as MathML and once as
+            # visible KaTeX HTML. Prefer the original TeX annotation so the
+            # Markdown contains one faithful, non-duplicated expression.
+            if "notion-text-equation-token" in child_classes:
+                annotation = child.find("annotation", attrs={"encoding": "application/x-tex"})
+                if annotation:
+                    parts.append(f"${annotation.get_text(strip=True)}$")
+                else:
+                    parts.append(_collapse(child.get_text(" ", strip=True)))
+                continue
+
+            if child.name == "math":
+                annotation = child.find("annotation", attrs={"encoding": "application/x-tex"})
+                if annotation:
+                    parts.append(f"${annotation.get_text(strip=True)}$")
+                else:
+                    parts.append(_collapse(child.get_text(" ", strip=True)))
+                continue
+
+            # Inline code is represented by a wrapper div in Notion exports.
+            if child.name == "code" or "notion-inline-code-container" in child_classes:
+                # Code content is literal: do not carry bold/italic markers
+                # from the styled Notion token into the fenced Markdown.
+                inner = _collapse(child.get_text(" ", strip=True).replace("\u200b", ""))
+                if inner:
+                    parts.append(f"`{inner}`")
+                continue
+
+            # Preserve destination URLs for linked source names and page
+            # mentions instead of retaining only their visible labels.
+            if child.name == "a":
+                if "notion-page-mention-token" in child_classes:
+                    # Page mentions contain separate emoji/title spans with
+                    # no literal whitespace between them in the HTML.
+                    inner = _collapse(child.get_text(" ", strip=True))
+                else:
+                    inner = _collapse(_extract_inline(child))
+                href = child.get("href")
+                if inner and href:
+                    parts.append(f"[{inner}]({href})")
+                elif inner:
+                    parts.append(inner)
+                continue
+
             style = child.get("style", "")
             text = _extract_inline(child)
             if not text.strip():
                 # Keep whitespace-only fragments so spacing is preserved
                 parts.append(text)
                 continue
-            is_bold = "font-weight:600" in style or "font-weight: 600" in style
-            is_italic = "font-style:italic" in style or "font-style: italic" in style
+            is_bold = (
+                child.name in {"b", "strong"}
+                or "font-weight:600" in style
+                or "font-weight: 600" in style
+            )
+            is_italic = (
+                child.name in {"i", "em"}
+                or "font-style:italic" in style
+                or "font-style: italic" in style
+            )
             inner = " ".join(text.split())  # collapse whitespace inside the span
             if is_bold:
                 inner = f"**{inner}**"
@@ -55,43 +116,93 @@ def _collapse(text: str) -> str:
     return " ".join(text.split())
 
 
+def _leaf(block: Tag) -> Tag | None:
+    """Return the editable content leaf for a Notion block, if present."""
+    return block.find(attrs={"data-content-editable-leaf": "true"})
+
+
+def _leaf_text(block: Tag, *, preserve_newlines: bool = False) -> str | None:
+    """Extract normalized inline text from a Notion block's editable leaf."""
+    leaf = _leaf(block)
+    if leaf is None:
+        return None
+
+    text = _extract_inline(leaf).replace("\u200b", "")
+    if preserve_newlines:
+        # Keep deliberate line breaks (used by a few quoted blocks), while
+        # removing HTML indentation around each line.
+        text = "\n".join(_collapse(line) for line in text.splitlines()).strip()
+    else:
+        text = _collapse(text)
+    return text or None
+
+
+def _code_block_to_md(block: Tag) -> str | None:
+    """Convert a Notion code block while preserving its whitespace."""
+    leaf = _leaf(block)
+    if leaf is None:
+        return None
+
+    code = leaf.get_text().replace("\u200b", "")
+    # Avoid adding an accidental blank line before the closing fence, but do
+    # not otherwise normalize the code's indentation or line structure.
+    code = code.rstrip("\n")
+    return f"```\n{code}\n```"
+
+
+def _quote_to_md(block: Tag) -> str | None:
+    """Convert a Notion quote block to a Markdown blockquote."""
+    text = _leaf_text(block, preserve_newlines=True)
+    if not text:
+        return None
+    return "\n".join(f"> {line}" if line else ">" for line in text.splitlines())
+
+
 # ---------------------------------------------------------------------------
 # Block-level extraction from Notion blocks
 # ---------------------------------------------------------------------------
 
 def _block_to_md(block: Tag) -> str | None:
-    """Convert a single notion-selectable block to a Markdown line."""
+    """Convert a single notion-selectable block to Markdown."""
     classes = " ".join(block.get("class", []))
 
     # Divider
     if "notion-divider-block" in classes:
         return "---"
 
+    # Headings. The class suffix reflects the Notion heading level, including
+    # newer exports such as notion-header_4-block.
+    header_match = re.search(r"\bnotion-header_(\d+)-block\b", classes)
+    if header_match:
+        level = max(1, min(int(header_match.group(1)), 6))
+        text = _leaf_text(block)
+        return f"{'#' * level} {text}" if text else None
+
     # Headings: sub_header → ##, sub_sub_header → ###
     if "notion-sub_header-block" in classes:
-        leaf = block.find(attrs={"data-content-editable-leaf": "true"})
-        if leaf:
-            return f"## {_collapse(_extract_inline(leaf))}"
-        return None
+        text = _leaf_text(block)
+        return f"## {text}" if text else None
 
     if "notion-sub_sub_header-block" in classes:
-        leaf = block.find(attrs={"data-content-editable-leaf": "true"})
-        if leaf:
-            return f"### {_collapse(_extract_inline(leaf))}"
-        return None
+        text = _leaf_text(block)
+        return f"### {text}" if text else None
 
     if "notion-header-block" in classes:
-        leaf = block.find(attrs={"data-content-editable-leaf": "true"})
-        if leaf:
-            return f"# {_collapse(_extract_inline(leaf))}"
-        return None
+        text = _leaf_text(block)
+        return f"# {text}" if text else None
+
+    # Quote
+    if "notion-quote-block" in classes:
+        return _quote_to_md(block)
+
+    # Code
+    if "notion-code-block" in classes:
+        return _code_block_to_md(block)
 
     # Bulleted list
     if "notion-bulleted_list-block" in classes:
-        leaf = block.find(attrs={"data-content-editable-leaf": "true"})
-        if leaf:
-            return f"- {_collapse(_extract_inline(leaf))}"
-        return None
+        text = _leaf_text(block)
+        return f"- {text}" if text else None
 
     # Numbered list
     if "notion-numbered_list-block" in classes:
@@ -107,10 +218,8 @@ def _block_to_md(block: Tag) -> str | None:
                     m = re.search(r'--pseudoBefore--content:\s*&quot;([^&]+)&quot;', content)
                     if m:
                         num = m.group(1).strip()
-        leaf = block.find(attrs={"data-content-editable-leaf": "true"})
-        if leaf:
-            return f"{num} {_collapse(_extract_inline(leaf))}"
-        return None
+        text = _leaf_text(block)
+        return f"{num} {text}" if text else None
 
     # Table
     if "notion-table-block" in classes:
@@ -121,25 +230,34 @@ def _block_to_md(block: Tag) -> str | None:
 
     # Plain text block (the most common)
     if "notion-text-block" in classes:
-        leaf = block.find(attrs={"data-content-editable-leaf": "true"})
-        if leaf:
-            return _collapse(_extract_inline(leaf))
-        return None
+        return _leaf_text(block)
 
-    return None
+    # Edit-reference cards are visible in the exported chat and may contain
+    # the title/action of a generated Notion page. Capture their visible text
+    # rather than silently dropping the block.
+    if "notion-edit_reference-block" in classes:
+        text = _collapse(block.get_text(" ", strip=True))
+        return f"> **Notion edit reference:** {text}" if text else None
+
+    # Last-resort fallback: retain visible content for any future Notion block
+    # type instead of omitting it from the transcript.
+    text = _leaf_text(block)
+    if text:
+        return text
+    text = _collapse(block.get_text(" ", strip=True))
+    return text or None
 
 
 def _table_to_md(table: Tag) -> str:
     """Convert an HTML <table> to a Markdown table."""
     rows: list[list[str]] = []
-    for tr in table.find_all("tr", class_="notion-table-row"):
+    for tr in table.find_all("tr"):
         cells: list[str] = []
         for cell in tr.find_all(["th", "td"]):
-            leaf = cell.find(attrs={"data-content-editable-leaf": "true"})
-            if leaf:
-                cells.append(_collapse(_extract_inline(leaf)))
-            else:
-                cells.append("")
+            leaf = _leaf(cell)
+            text = _collapse(_extract_inline(leaf)) if leaf else _collapse(cell.get_text(" ", strip=True))
+            # Escape table syntax without losing the cell's content.
+            cells.append(text.replace("|", r"\|").replace("\n", "<br>"))
         if cells:
             rows.append(cells)
 
